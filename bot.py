@@ -55,27 +55,25 @@ def is_valid_catalog_image(url: str) -> bool:
         return False
     blacklist = [
         "logo", "icon", "favicon", "avatar", "sprite", "button",
-        "flag", "footer", "header", "social", "appstore", "playstore",
-        "blank", "placeholder", "pixel", "reklam", "banner", "ads",
-        "cropped-", "150x150"
+        "flag", "social", "appstore", "playstore", "blank", "placeholder",
+        "pixel", "150x150", "cropped-"
     ]
     if any(b in low for b in blacklist):
         return False
     return any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"])
 
-def fetch_soup(url: str):
+def fetch_soup_and_html(url: str):
     try:
         r = requests.get(url, headers=HEADERS, timeout=20)
         if r.status_code != 200:
             print(f"[HATA] {url} -> Durum kodu: {r.status_code}")
-            return None
-        return BeautifulSoup(r.text, "html.parser")
+            return None, ""
+        return BeautifulSoup(r.text, "html.parser"), r.text
     except Exception as e:
         print(f"[HATA] {url} -> {e}")
-        return None
+        return None, ""
 
 def find_latest_post_url(soup, base_url: str, keywords: list):
-    """En üstteki gerçek katalog yazısını (kategori linklerini atlayarak) bulur."""
     candidates = []
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
@@ -84,7 +82,6 @@ def find_latest_post_url(soup, base_url: str, keywords: list):
         text_low = text.lower()
 
         if any(k in href_low or k in text_low for k in keywords):
-            # Genel kategori sayfalarını (/sok-aktuel/, /bim-aktuel/, /a101-aktuel/ vb.) atla
             if any(x in href_low for x in ["/category/", "/etiket/", "/tag/", "/author/", "#"]):
                 continue
             path_only = href_low.replace(base_url.lower().rstrip("/"), "").strip("/")
@@ -94,7 +91,6 @@ def find_latest_post_url(soup, base_url: str, keywords: list):
             full_url = urljoin(base_url, href)
             if full_url.rstrip("/") == base_url.rstrip("/"):
                 continue
-            # Tarih veya katalog kelimesi içeren linklere öncelik ver
             if any(w in href_low for w in ["2026", "aralik", "kasim", "katalog", "brosur", "aldin", "firsat"]):
                 return full_url, text
             candidates.append((full_url, text))
@@ -104,15 +100,14 @@ def find_latest_post_url(soup, base_url: str, keywords: list):
     return None, None
 
 def extract_hd_images_from_post(post_url: str):
-    soup = fetch_soup(post_url)
+    soup, raw_html = fetch_soup_and_html(post_url)
     if not soup:
         return []
 
     images = []
 
-    # 1. Tüm <img> etiketlerinden (data-src, srcset dahil) görsel topla
+    # 1. Standart <img> etiketleri (src, data-src, srcset dahil)
     for img in soup.find_all("img"):
-        # Önce srcset varsa en büyük (sonuncu) görseli al
         srcset = img.get("srcset") or img.get("data-srcset")
         src = None
         if srcset:
@@ -120,41 +115,33 @@ def extract_hd_images_from_post(post_url: str):
             if parts:
                 src = parts[-1]
         if not src:
-            src = (
-                img.get("data-src")
-                or img.get("data-lazy-src")
-                or img.get("data-original")
-                or img.get("data-full-url")
-                or img.get("src")
-            )
-        if not src:
-            continue
-
-        full_url = urljoin(post_url, src.strip())
-        if not is_valid_catalog_image(full_url):
-            continue
-
-        hd_url = clean_to_original_hd(full_url)
-        if hd_url not in images:
-            images.append(hd_url)
-
-    # 2. <a href="...jpg"> şeklinde doğrudan büyük görsel linki varsa onları da al
-    for a in soup.find_all("a", href=True):
-        href = a["href"].strip()
-        if any(ext in href.lower() for ext in [".jpg", ".jpeg", ".png", ".webp"]):
-            full_url = urljoin(post_url, href)
+            for attr in ["data-src", "data-lazy-src", "data-original", "data-full-url", "src"]:
+                val = img.get(attr)
+                if val:
+                    src = val
+                    break
+        if src:
+            full_url = urljoin(post_url, src.strip())
             if is_valid_catalog_image(full_url):
                 hd_url = clean_to_original_hd(full_url)
                 if hd_url not in images:
                     images.append(hd_url)
 
-    print(f"   -> Sayfada {len(images)} aday görsel bulundu.")
+    # 2. Doğrudan ham HTML/JavaScript içinde gömülü tüm görsel linklerini regex ile yakala
+    escaped_removed = raw_html.replace("\\/", "/")
+    found = re.findall(r'https?://[^\s"\'<>\\]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"\'<>\\]*)?', escaped_removed, re.IGNORECASE)
+    for u in found:
+        if is_valid_catalog_image(u):
+            hd_url = clean_to_original_hd(u)
+            if hd_url not in images:
+                images.append(hd_url)
+
+    print(f"   -> Sayfada {len(images)} aday görsel bulundu (HTML uzunluğu: {len(raw_html)} karakter).")
     if images:
-        print(f"   -> Örnek ilk görsel: {images[0]}")
+        print(f"   -> Örnek ilk 2 görsel: {images[:2]}")
     return images
 
 def download_hq_image(market_name: str, img_url: str):
-    """Önce HD halini indirir; 404 verirse orijinal haliyle indirir."""
     try:
         resp = requests.get(img_url, headers=HEADERS, timeout=25)
         if resp.status_code != 200:
@@ -228,7 +215,7 @@ def main():
     soups = []
     for s_url in SOURCES:
         print(f"Site kontrol ediliyor: {s_url}")
-        s = fetch_soup(s_url)
+        s, _ = fetch_soup_and_html(s_url)
         if s:
             soups.append((s_url, s))
 
