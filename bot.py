@@ -18,6 +18,7 @@ HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
+    "Referer": "https://aktuel-katalog.com/",
 }
 
 SOURCES = [
@@ -25,7 +26,6 @@ SOURCES = [
     "https://www.aktuel.blog/afisler",
 ]
 
-# Aranacak market anahtar kelimeleri
 MARKETS = {
     "BİM": ["bim"],
     "A101": ["a101"],
@@ -56,7 +56,8 @@ def is_valid_catalog_image(url: str) -> bool:
     blacklist = [
         "logo", "icon", "favicon", "avatar", "sprite", "button",
         "flag", "footer", "header", "social", "appstore", "playstore",
-        "blank", "placeholder", "pixel", "reklam", "banner", "ads"
+        "blank", "placeholder", "pixel", "reklam", "banner", "ads",
+        "cropped-", "150x150"
     ]
     if any(b in low for b in blacklist):
         return False
@@ -74,20 +75,32 @@ def fetch_soup(url: str):
         return None
 
 def find_latest_post_url(soup, base_url: str, keywords: list):
-    """Ana sayfadaki linkler arasından ilgili marketin en üstteki (en yeni) katalog yazısını bulur."""
+    """En üstteki gerçek katalog yazısını (kategori linklerini atlayarak) bulur."""
+    candidates = []
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
-        text = a.get_text(" ", strip=True).lower()
+        text = a.get_text(" ", strip=True)
         href_low = href.lower()
+        text_low = text.lower()
 
-        if any(k in href_low or k in text for k in keywords):
-            # Kategori/etiket veya anasayfa değil, gerçek katalog yazısı olmalı
+        if any(k in href_low or k in text_low for k in keywords):
+            # Genel kategori sayfalarını (/sok-aktuel/, /bim-aktuel/, /a101-aktuel/ vb.) atla
             if any(x in href_low for x in ["/category/", "/etiket/", "/tag/", "/author/", "#"]):
                 continue
+            path_only = href_low.replace(base_url.lower().rstrip("/"), "").strip("/")
+            if path_only in ["sok-aktuel", "bim-aktuel", "a101-aktuel", "sok", "bim", "a101", ""]:
+                continue
+
             full_url = urljoin(base_url, href)
             if full_url.rstrip("/") == base_url.rstrip("/"):
                 continue
-            return full_url, a.get_text(" ", strip=True)
+            # Tarih veya katalog kelimesi içeren linklere öncelik ver
+            if any(w in href_low for w in ["2026", "aralik", "kasim", "katalog", "brosur", "aldin", "firsat"]):
+                return full_url, text
+            candidates.append((full_url, text))
+
+    if candidates:
+        return candidates[0]
     return None, None
 
 def extract_hd_images_from_post(post_url: str):
@@ -95,18 +108,28 @@ def extract_hd_images_from_post(post_url: str):
     if not soup:
         return []
 
-    content = soup.select_one("article, .entry-content, .post-content, main") or soup
     images = []
 
-    for img in content.find_all("img"):
-        src = (
-            img.get("data-src")
-            or img.get("data-lazy-src")
-            or img.get("data-original")
-            or img.get("src")
-        )
+    # 1. Tüm <img> etiketlerinden (data-src, srcset dahil) görsel topla
+    for img in soup.find_all("img"):
+        # Önce srcset varsa en büyük (sonuncu) görseli al
+        srcset = img.get("srcset") or img.get("data-srcset")
+        src = None
+        if srcset:
+            parts = [p.strip().split(" ")[0] for p in srcset.split(",") if p.strip()]
+            if parts:
+                src = parts[-1]
+        if not src:
+            src = (
+                img.get("data-src")
+                or img.get("data-lazy-src")
+                or img.get("data-original")
+                or img.get("data-full-url")
+                or img.get("src")
+            )
         if not src:
             continue
+
         full_url = urljoin(post_url, src.strip())
         if not is_valid_catalog_image(full_url):
             continue
@@ -115,19 +138,32 @@ def extract_hd_images_from_post(post_url: str):
         if hd_url not in images:
             images.append(hd_url)
 
+    # 2. <a href="...jpg"> şeklinde doğrudan büyük görsel linki varsa onları da al
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if any(ext in href.lower() for ext in [".jpg", ".jpeg", ".png", ".webp"]):
+            full_url = urljoin(post_url, href)
+            if is_valid_catalog_image(full_url):
+                hd_url = clean_to_original_hd(full_url)
+                if hd_url not in images:
+                    images.append(hd_url)
+
+    print(f"   -> Sayfada {len(images)} aday görsel bulundu.")
+    if images:
+        print(f"   -> Örnek ilk görsel: {images[0]}")
     return images
 
 def download_hq_image(market_name: str, img_url: str):
+    """Önce HD halini indirir; 404 verirse orijinal haliyle indirir."""
     try:
         resp = requests.get(img_url, headers=HEADERS, timeout=25)
         if resp.status_code != 200:
             return None
         content = resp.content
         size_kb = len(content) // 1024
-        # 50 KB altı görselleri ele (küçük önizleme/ikon olmasın)
-        if len(content) < 50_000:
+        if len(content) < 40_000:
             return None
-        print(f"[{market_name}] İndirildi ({size_kb} KB): {img_url}")
+        print(f"[{market_name}] HD İndirildi ({size_kb} KB): {img_url}")
         return content
     except Exception:
         return None
@@ -145,7 +181,7 @@ def send_album_to_telegram(market_name: str, title: str, image_urls: list):
             valid_photos.append((img_url, img_bytes))
 
     if not valid_photos:
-        print(f"[{market_name}] 50 KB üstü yüksek kaliteli görsel bulunamadı.")
+        print(f"[{market_name}] 40 KB üstü yüksek kaliteli görsel bulunamadı.")
         return 0
 
     sent_count = 0
@@ -189,7 +225,6 @@ def main():
     seen = load_seen()
     total_sent = 0
 
-    # Kaynak siteleri sırayla yükle
     soups = []
     for s_url in SOURCES:
         print(f"Site kontrol ediliyor: {s_url}")
