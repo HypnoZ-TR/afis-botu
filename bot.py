@@ -1,7 +1,6 @@
 import os
 import json
 import time
-import re
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
@@ -16,6 +15,7 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/130.0.0.0 Safari/537.36"
     ),
+    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
     "Referer": "https://www.akakce.com/",
 }
@@ -50,14 +50,13 @@ def is_valid_catalog_image(url: str) -> bool:
     ]
     if any(b in low for b in blacklist):
         return False
-    # Sadece gerçek broşür/katalog görsellerini veya akakce cdn görsellerini al
     return any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"])
 
 def extract_images_from_akakce(market_name: str, url: str):
     try:
         r = requests.get(url, headers=HEADERS, timeout=20)
         if r.status_code != 200:
-            print(f"[{market_name}] Erişim başarısız ({r.status_code}): {url}")
+            print(f"[{market_name}] Liste sayfası erişim hatası: {r.status_code}")
             return []
     except Exception as e:
         print(f"[{market_name}] Bağlantı hatası: {e}")
@@ -80,26 +79,30 @@ def extract_images_from_akakce(market_name: str, url: str):
         if not is_valid_catalog_image(full_url):
             continue
 
-        # Küçük thumbnail boyut parametrelerini temizle (varsa büyük halini dene)
-        if "akakce.com" in full_url or "akakce" in full_url:
-            if full_url not in images:
-                images.append(full_url)
+        # Yüksek kaliteli orijinal görseli almaya çalış (küçük boyut etiketlerini temizle)
+        if full_url not in images:
+            images.append(full_url)
 
     print(f"[{market_name}] {len(images)} görsel adayı bulundu.")
-    # Her marketin en güncel ilk 10 görselini al
-    return [(u, f"{market_name} Aktüel Kataloğu") for u in images[:10]]
+    if images:
+        print(f"[{market_name}] Örnek ilk 3 URL: {images[:3]}")
+    return [(u, f"{market_name} Aktüel Kataloğu") for u in images[:15]]
 
-def download_image(img_url: str):
+def download_image(market_name: str, img_url: str):
     try:
         resp = requests.get(img_url, headers=HEADERS, timeout=20)
         if resp.status_code != 200:
+            print(f"[{market_name}] İndirme hatası ({resp.status_code}): {img_url}")
             return None
         content = resp.content
-        # 10 KB altındaysa boş/ikon görselidir, atla
-        if len(content) < 10_000:
+        size_kb = len(content) // 1024
+        if len(content) < 5_000:
+            print(f"[{market_name}] Çok küçük ({size_kb} KB), atlandı: {img_url}")
             return None
+        print(f"[{market_name}] İndirildi ({size_kb} KB): {img_url}")
         return content
-    except Exception:
+    except Exception as e:
+        print(f"[{market_name}] İndirme istisnası ({e}): {img_url}")
         return None
 
 def send_album_to_telegram(market_name: str, items: list):
@@ -110,7 +113,7 @@ def send_album_to_telegram(market_name: str, items: list):
     valid_photos = []
 
     for img_url, title in items:
-        img_bytes = download_image(img_url)
+        img_bytes = download_image(market_name, img_url)
         if img_bytes:
             valid_photos.append((img_url, title, img_bytes))
 
