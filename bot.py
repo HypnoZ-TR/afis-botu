@@ -18,18 +18,15 @@ HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
-    "Referer": "https://aktuel-katalog.com/",
+    "Referer": "https://www.aktuel.blog/",
 }
 
-SOURCES = [
-    "https://aktuel-katalog.com/",
-    "https://www.aktuel.blog/afisler",
-]
+BASE_URL = "https://www.aktuel.blog/afisler"
 
 MARKETS = {
-    "BİM": ["bim"],
-    "A101": ["a101"],
-    "ŞOK": ["sok", "şok"],
+    "BİM": "bim",
+    "A101": "a101",
+    "ŞOK": "sok",
 }
 
 def load_seen():
@@ -45,130 +42,76 @@ def save_seen(seen_set):
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(sorted(list(seen_set)), f, ensure_ascii=False, indent=2)
 
-def clean_to_original_hd(url: str) -> str:
-    """WordPress tarzı küçük boyut eklerini (-300x200, -768x1024 vb.) silip orijinal HD görseli döndür."""
-    return re.sub(r"-\d{2,4}x\d{2,4}(?=\.(?:jpg|jpeg|png|webp))", "", url, flags=re.IGNORECASE)
-
-def is_valid_catalog_image(url: str) -> bool:
-    low = url.lower()
-    if low.startswith("data:") or low.endswith(".svg") or low.endswith(".gif"):
-        return False
-    blacklist = [
-        "logo", "icon", "favicon", "avatar", "sprite", "button",
-        "flag", "social", "appstore", "playstore", "blank", "placeholder",
-        "pixel", "150x150", "cropped-"
-    ]
-    if any(b in low for b in blacklist):
-        return False
-    return any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"])
-
-def fetch_soup_and_html(url: str):
+def fetch_html(url: str):
     try:
-        r = requests.get(url, headers=HEADERS, timeout=20)
+        r = requests.get(url, headers=HEADERS, timeout=25)
         if r.status_code != 200:
             print(f"[HATA] {url} -> Durum kodu: {r.status_code}")
-            return None, ""
-        return BeautifulSoup(r.text, "html.parser"), r.text
+            return None
+        return r.text
     except Exception as e:
         print(f"[HATA] {url} -> {e}")
-        return None, ""
+        return None
 
-def find_latest_post_url(soup, base_url: str, keywords: list):
-    candidates = []
+def find_latest_catalog_url(html: str, market_key: str):
+    """aktuel.blog/afisler sayfasından ilgili marketin EN ÜSTTEKİ (en yeni) katalog linkini bulur."""
+    soup = BeautifulSoup(html, "html.parser")
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
-        text = a.get_text(" ", strip=True)
-        href_low = href.lower()
-        text_low = text.lower()
-
-        if any(k in href_low or k in text_low for k in keywords):
-            if any(x in href_low for x in ["/category/", "/etiket/", "/tag/", "/author/", "#"]):
-                continue
-            path_only = href_low.replace(base_url.lower().rstrip("/"), "").strip("/")
-            if path_only in ["sok-aktuel", "bim-aktuel", "a101-aktuel", "sok", "bim", "a101", ""]:
-                continue
-
-            full_url = urljoin(base_url, href)
-            if full_url.rstrip("/") == base_url.rstrip("/"):
-                continue
-            if any(w in href_low for w in ["2026", "aralik", "kasim", "katalog", "brosur", "aldin", "firsat"]):
-                return full_url, text
-            candidates.append((full_url, text))
-
-    if candidates:
-        return candidates[0]
+        if f"/aktuel/{market_key}-" in href.lower():
+            full_url = urljoin(BASE_URL, href)
+            title = a.get_text(" ", strip=True)
+            return full_url, title
     return None, None
 
-def extract_hd_images_from_post(post_url: str):
-    soup, raw_html = fetch_soup_and_html(post_url)
-    if not soup:
+def get_page_number(url: str) -> int:
+    m = re.search(r"sayfa-(\d+)", url.lower())
+    return int(m.group(1)) if m else 999
+
+def extract_only_original_hd_pages(post_url: str):
+    """
+    Sadece bu kataloğun kendi orijinal tam çözünürlüklü görsellerini alır.
+    /seo/, .480.webp, .960.webp, eski tarihler ve diğer marketler KESİNLİKLE elenir.
+    """
+    html = fetch_html(post_url)
+    if not html:
         return []
 
-    images = []
+    slug = post_url.rstrip("/").split("/")[-1].lower()
+    escaped_removed = html.replace("\\/", "/")
 
-    # 1. Standart <img> etiketleri (src, data-src, srcset dahil)
-    for img in soup.find_all("img"):
-        srcset = img.get("srcset") or img.get("data-srcset")
-        src = None
-        if srcset:
-            parts = [p.strip().split(" ")[0] for p in srcset.split(",") if p.strip()]
-            if parts:
-                src = parts[-1]
-        if not src:
-            for attr in ["data-src", "data-lazy-src", "data-original", "data-full-url", "src"]:
-                val = img.get(attr)
-                if val:
-                    src = val
-                    break
-        if src:
-            full_url = urljoin(post_url, src.strip())
-            if is_valid_catalog_image(full_url):
-                hd_url = clean_to_original_hd(full_url)
-                if hd_url not in images:
-                    images.append(hd_url)
+    # Sadece banner_images/ altında, /seo/ içermeyen ve bu kataloğun slug'ını taşıyan .webp/.jpg/.png
+    pattern = re.compile(
+        rf"https://www\.aktuel\.blog/assets/images/banner_images/(?!seo/){re.escape(slug)}[^\s\"'<>\\]+\.(?:webp|jpg|jpeg|png)",
+        re.IGNORECASE,
+    )
 
-    # 2. Doğrudan ham HTML/JavaScript içinde gömülü tüm görsel linklerini regex ile yakala
-    escaped_removed = raw_html.replace("\\/", "/")
-    found = re.findall(r'https?://[^\s"\'<>\\]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"\'<>\\]*)?', escaped_removed, re.IGNORECASE)
-    for u in found:
-        if is_valid_catalog_image(u):
-            hd_url = clean_to_original_hd(u)
-            if hd_url not in images:
-                images.append(hd_url)
+    found = sorted(set(pattern.findall(escaped_removed)), key=get_page_number)
+    print(f"   -> Temiz HD sayfa sayısı: {len(found)}")
+    return found
 
-    print(f"   -> Sayfada {len(images)} aday görsel bulundu (HTML uzunluğu: {len(raw_html)} karakter).")
-    if images:
-        print(f"   -> Örnek ilk 2 görsel: {images[:2]}")
-    return images
-
-def download_hq_image(market_name: str, img_url: str):
+def download_image(market_name: str, img_url: str):
     try:
         resp = requests.get(img_url, headers=HEADERS, timeout=25)
-        if resp.status_code != 200:
+        if resp.status_code != 200 or len(resp.content) < 50_000:
             return None
-        content = resp.content
-        size_kb = len(content) // 1024
-        if len(content) < 40_000:
-            return None
-        print(f"[{market_name}] HD İndirildi ({size_kb} KB): {img_url}")
-        return content
-    except Exception:
+        size_kb = len(resp.content) // 1024
+        print(f"[{market_name}] İndirildi ({size_kb} KB): {img_url}")
+        return resp.content
+    except Exception as e:
+        print(f"[{market_name}] İndirme hatası: {e}")
         return None
 
 def send_album_to_telegram(market_name: str, title: str, image_urls: list):
-    if not image_urls:
-        return 0
-
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMediaGroup"
     valid_photos = []
 
     for img_url in image_urls:
-        img_bytes = download_hq_image(market_name, img_url)
+        img_bytes = download_image(market_name, img_url)
         if img_bytes:
             valid_photos.append((img_url, img_bytes))
 
     if not valid_photos:
-        print(f"[{market_name}] 40 KB üstü yüksek kaliteli görsel bulunamadı.")
         return 0
 
     sent_count = 0
@@ -179,13 +122,13 @@ def send_album_to_telegram(market_name: str, title: str, image_urls: list):
 
         for idx, (img_url, img_bytes) in enumerate(chunk):
             attach_name = f"photo_{idx}"
-            files[attach_name] = (f"katalog_{idx}.jpg", img_bytes, "image/jpeg")
+            files[attach_name] = (f"{market_name}_sayfa_{i + idx + 1}.webp", img_bytes, "image/webp")
             media_item = {"type": "photo", "media": f"attach://{attach_name}"}
-            if idx == 0:
-                caption_text = f"🛒 {market_name} Yeni Katalog!"
+            if idx == 0 and i == 0:
+                caption = f"🛒 {market_name} Yeni Katalog Geldi!"
                 if title:
-                    caption_text += f"\n{title[:120]}"
-                media_item["caption"] = caption_text
+                    caption += f"\n{title[:120]}"
+                media_item["caption"] = caption
             media.append(media_item)
 
         try:
@@ -193,7 +136,7 @@ def send_album_to_telegram(market_name: str, title: str, image_urls: list):
                 url,
                 data={"chat_id": CHAT_ID, "media": json.dumps(media)},
                 files=files,
-                timeout=60,
+                timeout=120,
             )
             if resp.status_code == 200:
                 sent_count += len(chunk)
@@ -210,48 +153,35 @@ def main():
         raise ValueError("TELEGRAM_TOKEN veya TELEGRAM_CHAT_ID eksik!")
 
     seen = load_seen()
-    total_sent = 0
-
-    soups = []
-    for s_url in SOURCES:
-        print(f"Site kontrol ediliyor: {s_url}")
-        s, _ = fetch_soup_and_html(s_url)
-        if s:
-            soups.append((s_url, s))
-
-    if not soups:
-        print("Hiçbir kaynak siteye erişilemedi!")
+    main_html = fetch_html(BASE_URL)
+    if not main_html:
+        print("Ana sayfa yüklenemedi.")
         return
 
-    for market_name, keywords in MARKETS.items():
+    total_sent = 0
+
+    for market_name, market_key in MARKETS.items():
         print(f"\nKontrol ediliyor: {market_name}...")
-        found_post = False
+        post_url, post_title = find_latest_catalog_url(main_html, market_key)
+        if not post_url:
+            print(f"[{market_name}] Güncel katalog linki bulunamadı.")
+            continue
 
-        for s_url, soup in soups:
-            post_url, post_title = find_latest_post_url(soup, s_url, keywords)
-            if not post_url:
-                continue
+        print(f"[{market_name}] Katalog: {post_url}")
+        if post_url in seen:
+            print(f"[{market_name}] Bu katalog zaten daha önce gönderildi.")
+            continue
 
-            print(f"[{market_name}] Katalog sayfası bulundu: {post_url}")
-            img_urls = extract_hd_images_from_post(post_url)
-            new_urls = [u for u in img_urls if u not in seen]
+        img_urls = extract_only_original_hd_pages(post_url)
+        if not img_urls:
+            print(f"[{market_name}] Bu katalogda uygun HD sayfa bulunamadı.")
+            continue
 
-            if new_urls:
-                sent = send_album_to_telegram(market_name, post_title, new_urls)
-                if sent > 0:
-                    for u in new_urls:
-                        seen.add(u)
-                    total_sent += sent
-                    found_post = True
-                    print(f"[{market_name}] Telegram'a {sent} HD katalog sayfası gönderildi.")
-                    break
-            else:
-                print(f"[{market_name}] Bu sayfadaki görseller zaten gönderilmiş veya boş.")
-                found_post = True
-                break
-
-        if not found_post:
-            print(f"[{market_name}] Güncel katalog bulunamadı.")
+        sent = send_album_to_telegram(market_name, post_title, img_urls)
+        if sent > 0:
+            seen.add(post_url)
+            total_sent += sent
+            print(f"[{market_name}] Telegram'a {sent} adet orijinal HD sayfa gönderildi.")
 
     save_seen(seen)
     print(f"\nİşlem tamamlandı. Toplam gönderilen: {total_sent}")
