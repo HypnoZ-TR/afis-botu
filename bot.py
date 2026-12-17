@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import re
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
@@ -17,13 +18,18 @@ HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
-    "Referer": "https://www.akakce.com/",
 }
 
-TARGETS = {
-    "BİM": "https://www.akakce.com/brosurler/bim/",
-    "A101": "https://www.akakce.com/brosurler/a101/",
-    "ŞOK": "https://www.akakce.com/brosurler/sok/",
+SOURCES = [
+    "https://aktuel-katalog.com/",
+    "https://www.aktuel.blog/afisler",
+]
+
+# Aranacak market anahtar kelimeleri
+MARKETS = {
+    "BİM": ["bim"],
+    "A101": ["a101"],
+    "ŞOK": ["sok", "şok"],
 }
 
 def load_seen():
@@ -39,83 +45,77 @@ def save_seen(seen_set):
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(sorted(list(seen_set)), f, ensure_ascii=False, indent=2)
 
-def is_real_brochure_image(url: str) -> bool:
+def clean_to_original_hd(url: str) -> str:
+    """WordPress tarzı küçük boyut eklerini (-300x200, -768x1024 vb.) silip orijinal HD görseli döndür."""
+    return re.sub(r"-\d{2,4}x\d{2,4}(?=\.(?:jpg|jpeg|png|webp))", "", url, flags=re.IGNORECASE)
+
+def is_valid_catalog_image(url: str) -> bool:
     low = url.lower()
-    # Akakçe market logolarını (/im/m4/) ve ikonları kesinlikle ele
-    if "/im/m4/" in low or "/im/m" in low:
-        return False
     if low.startswith("data:") or low.endswith(".svg") or low.endswith(".gif"):
         return False
     blacklist = [
         "logo", "icon", "favicon", "avatar", "sprite", "button",
         "flag", "footer", "header", "social", "appstore", "playstore",
-        "blank", "placeholder", "pixel", "_market"
+        "blank", "placeholder", "pixel", "reklam", "banner", "ads"
     ]
     if any(b in low for b in blacklist):
         return False
     return any(ext in low for ext in [".jpg", ".jpeg", ".png", ".webp"])
 
-def get_catalog_images(market_name: str, list_url: str):
+def fetch_soup(url: str):
     try:
-        r = requests.get(list_url, headers=HEADERS, timeout=20)
+        r = requests.get(url, headers=HEADERS, timeout=20)
         if r.status_code != 200:
-            print(f"[{market_name}] Liste sayfası hatası: {r.status_code}")
-            return []
+            print(f"[HATA] {url} -> Durum kodu: {r.status_code}")
+            return None
+        return BeautifulSoup(r.text, "html.parser")
     except Exception as e:
-        print(f"[{market_name}] Bağlantı hatası: {e}")
+        print(f"[HATA] {url} -> {e}")
+        return None
+
+def find_latest_post_url(soup, base_url: str, keywords: list):
+    """Ana sayfadaki linkler arasından ilgili marketin en üstteki (en yeni) katalog yazısını bulur."""
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        text = a.get_text(" ", strip=True).lower()
+        href_low = href.lower()
+
+        if any(k in href_low or k in text for k in keywords):
+            # Kategori/etiket veya anasayfa değil, gerçek katalog yazısı olmalı
+            if any(x in href_low for x in ["/category/", "/etiket/", "/tag/", "/author/", "#"]):
+                continue
+            full_url = urljoin(base_url, href)
+            if full_url.rstrip("/") == base_url.rstrip("/"):
+                continue
+            return full_url, a.get_text(" ", strip=True)
+    return None, None
+
+def extract_hd_images_from_post(post_url: str):
+    soup = fetch_soup(post_url)
+    if not soup:
         return []
 
-    soup = BeautifulSoup(r.text, "html.parser")
+    content = soup.select_one("article, .entry-content, .post-content, main") or soup
     images = []
 
-    # 1. Doğrudan liste sayfasındaki büyük broşür görsellerini (logo hariç) al
-    for img in soup.find_all("img"):
+    for img in content.find_all("img"):
         src = (
             img.get("data-src")
-            or img.get("data-original")
             or img.get("data-lazy-src")
+            or img.get("data-original")
             or img.get("src")
         )
         if not src:
             continue
-        full_url = urljoin(list_url, src.strip())
-        if is_real_brochure_image(full_url) and full_url not in images:
-            images.append(full_url)
+        full_url = urljoin(post_url, src.strip())
+        if not is_valid_catalog_image(full_url):
+            continue
 
-    # 2. En güncel broşür detay linklerine girip orijinal yüksek kaliteli sayfaları topla
-    brochure_links = []
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if "/brosurler/" in href and href.count("/") >= 4:
-            full_link = urljoin(list_url, href)
-            if full_link not in brochure_links and full_link != list_url:
-                brochure_links.append(full_link)
+        hd_url = clean_to_original_hd(full_url)
+        if hd_url not in images:
+            images.append(hd_url)
 
-    for b_url in brochure_links[:2]:  # En güncel ilk 2 kataloğa gir
-        try:
-            br = requests.get(b_url, headers=HEADERS, timeout=20)
-            if br.status_code != 200:
-                continue
-            bsoup = BeautifulSoup(br.text, "html.parser")
-            for img in bsoup.find_all("img"):
-                src = (
-                    img.get("data-src")
-                    or img.get("data-original")
-                    or img.get("data-lazy-src")
-                    or img.get("src")
-                )
-                if not src:
-                    continue
-                full_url = urljoin(b_url, src.strip())
-                if is_real_brochure_image(full_url) and full_url not in images:
-                    images.append(full_url)
-        except Exception as e:
-            print(f"[{market_name}] Detay sayfa hatası: {e}")
-
-    print(f"[{market_name}] Logo hariç {len(images)} gerçek broşür görseli adayı bulundu.")
-    if images:
-        print(f"[{market_name}] İlk 3 gerçek URL: {images[:3]}")
-    return [(u, f"{market_name} Aktüel Kataloğu") for u in images[:20]]
+    return images
 
 def download_hq_image(market_name: str, img_url: str):
     try:
@@ -124,28 +124,28 @@ def download_hq_image(market_name: str, img_url: str):
             return None
         content = resp.content
         size_kb = len(content) // 1024
-        # Gerçek yüksek kaliteli katalog sayfası en az 30 KB olur
-        if len(content) < 30_000:
+        # 50 KB altı görselleri ele (küçük önizleme/ikon olmasın)
+        if len(content) < 50_000:
             return None
-        print(f"[{market_name}] Yüksek kaliteli görsel indirildi ({size_kb} KB): {img_url}")
+        print(f"[{market_name}] İndirildi ({size_kb} KB): {img_url}")
         return content
     except Exception:
         return None
 
-def send_album_to_telegram(market_name: str, items: list):
-    if not items:
+def send_album_to_telegram(market_name: str, title: str, image_urls: list):
+    if not image_urls:
         return 0
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMediaGroup"
     valid_photos = []
 
-    for img_url, title in items:
+    for img_url in image_urls:
         img_bytes = download_hq_image(market_name, img_url)
         if img_bytes:
-            valid_photos.append((img_url, title, img_bytes))
+            valid_photos.append((img_url, img_bytes))
 
     if not valid_photos:
-        print(f"[{market_name}] 30 KB üstü yüksek kaliteli broşür görseli bulunamadı.")
+        print(f"[{market_name}] 50 KB üstü yüksek kaliteli görsel bulunamadı.")
         return 0
 
     sent_count = 0
@@ -154,12 +154,15 @@ def send_album_to_telegram(market_name: str, items: list):
         media = []
         files = {}
 
-        for idx, (img_url, title, img_bytes) in enumerate(chunk):
+        for idx, (img_url, img_bytes) in enumerate(chunk):
             attach_name = f"photo_{idx}"
             files[attach_name] = (f"katalog_{idx}.jpg", img_bytes, "image/jpeg")
             media_item = {"type": "photo", "media": f"attach://{attach_name}"}
             if idx == 0:
-                media_item["caption"] = f"🛒 {market_name} Yeni Katalog Geldi!"
+                caption_text = f"🛒 {market_name} Yeni Katalog!"
+                if title:
+                    caption_text += f"\n{title[:120]}"
+                media_item["caption"] = caption_text
             media.append(media_item)
 
         try:
@@ -186,22 +189,50 @@ def main():
     seen = load_seen()
     total_sent = 0
 
-    for market_name, target_url in TARGETS.items():
-        print(f"Kontrol ediliyor: {market_name}...")
-        found_items = get_catalog_images(market_name, target_url)
-        new_items = [(u, t) for (u, t) in found_items if u not in seen]
+    # Kaynak siteleri sırayla yükle
+    soups = []
+    for s_url in SOURCES:
+        print(f"Site kontrol ediliyor: {s_url}")
+        s = fetch_soup(s_url)
+        if s:
+            soups.append((s_url, s))
 
-        if new_items:
-            sent = send_album_to_telegram(market_name, new_items)
-            for u, _ in new_items:
-                seen.add(u)
-            total_sent += sent
-            print(f"[{market_name}] Telegram'a {sent} katalog görseli gönderildi.")
-        else:
-            print(f"[{market_name}] Yeni katalog yok.")
+    if not soups:
+        print("Hiçbir kaynak siteye erişilemedi!")
+        return
+
+    for market_name, keywords in MARKETS.items():
+        print(f"\nKontrol ediliyor: {market_name}...")
+        found_post = False
+
+        for s_url, soup in soups:
+            post_url, post_title = find_latest_post_url(soup, s_url, keywords)
+            if not post_url:
+                continue
+
+            print(f"[{market_name}] Katalog sayfası bulundu: {post_url}")
+            img_urls = extract_hd_images_from_post(post_url)
+            new_urls = [u for u in img_urls if u not in seen]
+
+            if new_urls:
+                sent = send_album_to_telegram(market_name, post_title, new_urls)
+                if sent > 0:
+                    for u in new_urls:
+                        seen.add(u)
+                    total_sent += sent
+                    found_post = True
+                    print(f"[{market_name}] Telegram'a {sent} HD katalog sayfası gönderildi.")
+                    break
+            else:
+                print(f"[{market_name}] Bu sayfadaki görseller zaten gönderilmiş veya boş.")
+                found_post = True
+                break
+
+        if not found_post:
+            print(f"[{market_name}] Güncel katalog bulunamadı.")
 
     save_seen(seen)
-    print(f"İşlem tamamlandı. Toplam gönderilen: {total_sent}")
+    print(f"\nİşlem tamamlandı. Toplam gönderilen: {total_sent}")
 
 if __name__ == "__main__":
     main()
