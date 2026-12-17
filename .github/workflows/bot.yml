@@ -2,9 +2,8 @@ name: Aktuel Katalog Botu
 
 on:
   schedule:
-    # Her saat başı çalışır (UTC'ye göre saat başları = Türkiye saatiyle de saat başları)
     - cron: "0 * * * *"
-  workflow_dispatch: # GitHub'dan istediğin an elle "Run workflow" deyip test etmeni sağlar
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -22,8 +21,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Kütüphaneleri yükle
-        run: pip install -r requirements.txt
+      - name: Kütüphaneleri ve Tarayıcıyı yükle
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
 
       - name: Botu çalıştır
         env:
